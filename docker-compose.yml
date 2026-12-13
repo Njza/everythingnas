@@ -1,7 +1,18 @@
 services:
   nas-search:
-    image: python:3.15-slim
-    command: python -u /app/nas_search.py
+    image: alpine:3  # only a shell and wget: the server itself is one static binary
+    # First start: fetch the server built for this NAS's CPU (x86_64 or aarch64) from the latest GitHub release into
+    # this folder, over HTTPS. Later versions come from the web page's 更新并重启, which replaces it in place.
+    command:
+      - sh
+      - -c
+      - |
+        cd /app
+        if [ ! -x nas-search ]; then
+          wget -qO nas-search.new "https://github.com/Njza/everythingnas/releases/latest/download/nas-search-$$(uname -m)" &&
+            chmod +x nas-search.new && mv nas-search.new nas-search || exit 1
+        fi
+        exec ./nas-search
     environment:
       NAS_NAME: NAS          # optional: only shown; the search bar opens files by the address in its settings
       CHECK_MINUTES: 1       # new, renamed and deleted files: lists again only folders whose date modified changed
@@ -13,7 +24,7 @@ services:
     extra_hosts:
       - host.docker.internal:host-gateway   # the NAS itself, as seen from inside the container
     volumes:
-      # This folder, writable: the web page's 更新并重启 replaces nas_search.py in it
+      # This folder, writable: the server is downloaded into it, and the web page's 更新并重启 replaces it there
       - .:/app
       # DSM's own certificate: the server speaks HTTPS with it, so NAS passwords never cross the LAN in plain text.
       # Without it the server refuses NAS logins (DSM_URL); with DSM_URL "" it then speaks plain HTTP.

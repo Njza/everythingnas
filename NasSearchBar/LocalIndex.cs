@@ -10,7 +10,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace NasSearchBar;
 
-// Searches this PC's own drives, next to the NAS when one is set, with nas_search.py's query syntax.
+// Searches this PC's own drives, next to the NAS when one is set, with the NAS server's query syntax.
 // An NTFS drive is read from its master file table and then followed through its change journal, as Everything
 // does: the whole drive in seconds, then every create, delete and rename as it happens. That needs admin rights;
 // without them, or on FAT/exFAT, the drive is walked folder by folder and walked again on a timer.
@@ -129,7 +129,7 @@ public sealed class LocalIndex
         }
 
         // "C:/Users/me/" per folder slot (null for files): path terms match the folder path with / for \,
-        // as nas_search.py does. All rebuilt only after a folder was renamed or moved; a new folder gets just its own.
+        // as the NAS server does. All rebuilt only after a folder was renamed or moved; a new folder gets just its own.
         // The arrays can be longer than Names.
         public (string?[] Pre, string?[] PreLow) Prefixes()
         {
@@ -482,7 +482,7 @@ public sealed class LocalIndex
         }, ct);
     }
 
-    // Everything syntax, as in nas_search.py: space = AND, | = OR (binds tighter than AND), ! = NOT, < > = group,
+    // Everything syntax, as in the NAS server: space = AND, | = OR (binds tighter than AND), ! = NOT, < > = group,
     // "..." = plain text. Returns a test per live slot.
     static readonly Regex Token = new(@"[|<>]|(?:""[^""]*""?|[^\s|<>""])+");
     static readonly Regex Mod = new(@"^(files?|folders?|path|case|regex|ext):", RegexOptions.IgnoreCase);
@@ -510,7 +510,7 @@ public sealed class LocalIndex
     {
         var toks = new Stack<string>(Token.Matches(q).Select(m => m.Value).Reverse());
         // How much a test costs per entry; AND runs the cheap ones first, so the dear ones see only what is left.
-        // Not set for NOT, OR and groups: they go last, as in nas_search.py.
+        // Not set for NOT, OR and groups: they go last, as in the NAS server.
         var cost = new Dictionary<Func<int, bool>, int>();
 
         Func<int, bool> Expr(bool inner)

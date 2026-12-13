@@ -10,7 +10,7 @@ public class NasClientTests
 {
     const string Json = """{"total": 1, "indexed": 5, "scanned": 0, "results": [{"name": "a.docx", "path": "\\\\N\\docs", "size": 1, "mtime": 0}]}""";
 
-    // Tiny stand-in for nas_search.py: answers every request with `status` and `body`, records the request
+    // Tiny stand-in for the NAS server: answers every request with `status` and `body`, records the request
     sealed class FakeServer : IDisposable
     {
         readonly HttpListener listener = new();
@@ -71,7 +71,7 @@ public class NasClientTests
     [Fact]
     public async Task Localhost_reaches_an_ipv4_only_server_without_the_ipv6_delay()
     {
-        var l = new TcpListener(IPAddress.Loopback, 0);  // IPv4 only, like nas_search.py
+        var l = new TcpListener(IPAddress.Loopback, 0);  // IPv4 only, like the NAS server
         l.Start();
         var port = ((IPEndPoint)l.LocalEndpoint).Port;
         _ = Task.Run(async () =>
@@ -105,7 +105,7 @@ public class NasClientTests
         Assert.Equal(HttpStatusCode.Unauthorized, e.StatusCode);
     }
 
-    // nas_search.py on HTTPS with a self-signed certificate, like DSM's: answers every connection with Json
+    // the NAS server on HTTPS with a self-signed certificate, like DSM's: answers every connection with Json
     static (Uri Url, string Pin) FakeHttpsServer()
     {
         using var key = RSA.Create(2048);

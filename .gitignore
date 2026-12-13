@@ -5,7 +5,7 @@ dist/
 .vs/
 *.user
 
-# Python
-__pycache__/
+# Rust build output
+target/
 
 .DS_Store

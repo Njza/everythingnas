@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 
 namespace NasSearchBar;
 
-// Shape of nas_search.py's /search response. No WPF types here, so tests run on any OS.
+// Shape of the NAS server's /search response. No WPF types here, so tests run on any OS.
 public record SearchResponse(int Total, int Indexed, Hit[] Results)
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -19,7 +19,7 @@ public record SearchResponse(int Total, int Indexed, Hit[] Results)
     }
 }
 
-// nas_search.py's /exts: every file extension in the index, most files first
+// the NAS server's /exts: every file extension in the index, most files first
 public record ExtsResponse(ExtCount[] Exts);
 public record ExtCount(string Ext, int Count);
 

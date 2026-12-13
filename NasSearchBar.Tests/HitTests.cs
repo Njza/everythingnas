@@ -3,7 +3,7 @@ using NasSearchBar;
 
 public class HitTests
 {
-    // Captured from nas_search.py's /search endpoint
+    // Captured from the NAS server's /search endpoint
     const string ServerJson = """
         {"total": 2, "indexed": 13, "scanned": 1793682644.4, "results": [
           {"name": "\u732b\u54aa.jpg", "path": "\\\\DS920\\photo\\2024", "size": 846338, "mtime": 1793682642.7},
