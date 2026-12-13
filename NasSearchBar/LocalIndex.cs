@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.IO;
 using System.IO.Enumeration;
@@ -396,52 +397,70 @@ public sealed class LocalIndex
         await first.WaitAsync(ct);
         return await Task.Run(() =>
         {
+            const int k = Limit + 20;  // a few extra, for hits deleted since a walked root was last walked
             var total = 0;
             var indexed = 0;
-            var top = new List<(string Low, Hit Hit, string Full, bool Dir)>();
+            var top = new List<(string Low, int Slot, Hit Hit, string Full, bool Dir)>();
             foreach (var v in volumes)
             {
                 lock (v!)
                 {
                     var test = Parse(q, v);
-                    var hits = Enumerable.Range(0, v.Names.Count).AsParallel().WithCancellation(ct)
-                        .Where(i => v.Names[i] is not null && test(i)).ToArray();
-                    total += hits.Length;
+                    var best = new PriorityQueue<int, (string Low, int Slot)>(Last);
+                    // each thread counts its part's hits and keeps its own first k; the few kept are merged at its end
+                    Parallel.ForEach(Partitioner.Create(0, v.Lows.Count), new ParallelOptions { CancellationToken = ct },
+                        () => (Hits: 0, Best: new PriorityQueue<int, (string Low, int Slot)>(Last)),
+                        (part, _, mine) =>
+                        {
+                            for (var i = part.Item1; i < part.Item2; i++)
+                                if (v.Lows[i] is { } low && test(i))
+                                {
+                                    mine.Hits++;
+                                    Keep(mine.Best, (low, i), k);
+                                }
+                            return mine;
+                        },
+                        mine =>
+                        {
+                            lock (best)
+                            {
+                                total += mine.Hits;
+                                foreach (var (_, hit) in mine.Best.UnorderedItems) Keep(best, hit, k);
+                            }
+                        });
                     indexed += v.Live;
-                    // a few extra, for hits deleted since a walked root was last walked
-                    foreach (var i in First(hits, v.Lows, Limit + 20))
+                    foreach (var (i, (low, _)) in best.UnorderedItems)
                     {
                         var dir = v.DirPath(i);
-                        top.Add((v.Lows[i]!, new Hit(v.Names[i]!, @"\\localhost\" + dir[0] + "$" + dir[2..], null, 0),
+                        top.Add((low, i, new Hit(v.Names[i]!, @"\\localhost\" + dir[0] + "$" + dir[2..], null, 0),
                             dir + "\\" + v.Names[i], v.IsDir[i]));
                     }
                 }
             }
-            var results = new List<Hit>();
-            foreach (var (_, hit, full, dir) in top.OrderBy(t => t.Low, StringComparer.Ordinal))
+            Hit? Stat((string Low, int Slot, Hit Hit, string Full, bool Dir) t)
             {
-                if (results.Count == Limit) break;
-                FileSystemInfo f = dir ? new DirectoryInfo(full) : new FileInfo(full);
-                if (!f.Exists) continue;
-                results.Add(hit with { Size = f is FileInfo fi ? fi.Length : null, Mtime = f.LastWriteTimeUtc.Subtract(DateTime.UnixEpoch).TotalSeconds });
+                FileSystemInfo f = t.Dir ? new DirectoryInfo(t.Full) : new FileInfo(t.Full);
+                return f.Exists ? t.Hit with { Size = (f as FileInfo)?.Length, Mtime = f.LastWriteTimeUtc.Subtract(DateTime.UnixEpoch).TotalSeconds } : null;
             }
-            return new SearchResponse(total, indexed, results.ToArray());
+            // Size and date from the disk. Read one by one they took most of a search, so the first Limit are read at
+            // once; the ones after them only when some of those are gone.
+            var sorted = top.OrderBy(t => t.Low, StringComparer.Ordinal).ThenBy(t => t.Slot).ToArray();
+            var results = sorted.Take(Limit).AsParallel().AsOrdered().WithCancellation(ct).Select(Stat).AsSequential()
+                .Concat(sorted.Skip(Limit).Select(Stat)).OfType<Hit>().Take(Limit).ToArray();
+            return new SearchResponse(total, indexed, results);
         }, ct);
     }
 
-    // The k hits first in name order, sorted. A max-heap of k: most hits lose one comparison against its top,
+    // Last in name order first, so a heap's top is the one to drop. Slots break ties: same-named files keep one order.
+    static readonly Comparer<(string Low, int Slot)> Last = Comparer<(string Low, int Slot)>.Create((a, b) =>
+        string.CompareOrdinal(b.Low, a.Low) is var c and not 0 ? c : b.Slot.CompareTo(a.Slot));
+
+    // Keeps in heap the k hits first in name order. A max-heap: most hits lose one comparison against its top,
     // where sorting all of them (a short query matches most of the drive) took most of the search.
-    static IEnumerable<int> First(int[] hits, List<string?> lows, int k)
+    static void Keep(PriorityQueue<int, (string Low, int Slot)> heap, (string Low, int Slot) hit, int k)
     {
-        var heap = new PriorityQueue<int, string>(k + 1, Comparer<string>.Create((a, b) => string.CompareOrdinal(b, a)));
-        foreach (var i in hits)
-        {
-            if (heap.Count < k) heap.Enqueue(i, lows[i]!);
-            else if (string.CompareOrdinal(lows[i], heap.TryPeek(out _, out var last) ? last : null) < 0) heap.EnqueueDequeue(i, lows[i]!);
-        }
-        var sorted = new int[heap.Count];
-        for (var n = sorted.Length - 1; n >= 0; n--) sorted[n] = heap.Dequeue();
-        return sorted;
+        if (heap.Count < k) heap.Enqueue(hit.Slot, hit);
+        else if (heap.TryPeek(out _, out var last) && Last.Compare(hit, last) > 0) heap.EnqueueDequeue(hit.Slot, hit);
     }
 
     static readonly Regex ExtOk = new(@"^[^\s|<>"";]+$");
@@ -452,11 +471,12 @@ public sealed class LocalIndex
         return await Task.Run(() =>
         {
             var counts = new Dictionary<string, int>();
+            var count = counts.GetAlternateLookup<ReadOnlySpan<char>>();  // counts without making a string per file
             foreach (var v in volumes)
                 lock (v!)
                     for (var i = 0; i < v.Lows.Count; i++)
                         if (v.Lows[i] is { } l && !v.IsDir[i] && l.LastIndexOf('.') is var dot and >= 0)
-                            counts[l[(dot + 1)..]] = counts.GetValueOrDefault(l[(dot + 1)..]) + 1;
+                            CollectionsMarshal.GetValueRefOrAddDefault(count, l.AsSpan(dot + 1), out _)++;
             return new ExtsResponse(counts.Where(c => ExtOk.IsMatch(c.Key)).Select(c => new ExtCount(c.Key, c.Value))
                 .OrderByDescending(e => e.Count).ToArray());
         }, ct);
