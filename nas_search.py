@@ -19,10 +19,10 @@ from bisect import bisect_right
 from collections import Counter, namedtuple
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import accumulate, compress, count, filterfalse, repeat
-from operator import add, and_, contains, not_, or_
+from operator import add, contains, not_, or_
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-VERSION = '1.2.0'  # raise it when this file changes: the web page shows it, so you can see which one the NAS runs
+VERSION = '1.2.1'  # raise it when this file changes: the web page shows it, so you can see which one the NAS runs
 ROOT = os.environ.get('ROOT', '/data').rstrip('/')
 NAS = os.environ.get('NAS_NAME', 'NAS')
 SCAN_MINUTES = float(os.environ.get('SCAN_MINUTES', '30'))  # full rescan: also catches edited files' sizes and dates
@@ -60,7 +60,8 @@ def pack(names, parent, isdir, dirs, scanned, size=None, mtime=None, rels=None, 
     names = '\0'.join([names[i] for i in order]).split('\0') if names else []
     lows = big[1:-1].split('\0') if names else []
     starts = array('q', accumulate(map(add, map(len, lows), repeat(1)), initial=0))
-    return Index(names, lows, [parent[i] for i in order], bytearray(map(isdir.__getitem__, order)),
+    # parent as an array, not a list: its numbers then lie in entry order in memory too (lookups ~3x faster)
+    return Index(names, lows, array('i', map(parent.__getitem__, order)), bytearray(map(isdir.__getitem__, order)),
                  dirs, big, starts, scanned, array('q', map(size.__getitem__, order)),
                  array('d', map(mtime.__getitem__, order)), {}, rels, dirtime, listed)
 
@@ -108,18 +109,17 @@ def build(old=None):
     # shortcut: ~320 MB RAM per million entries (about double while the index changes). A check sees names added,
     # deleted or renamed, but an edited file's size and date, and a folder date set back by a copy tool (robocopy
     # /DCOPY:T, rsync -t), wait for the next full scan. Upgrade to inotify + SQLite past a few million files.
-    same, kids, subs = {}, [], []
+    same, subs, moved = {}, [], []
     if old:
         now = array('q', map(stamp, old.rels))  # one stat per folder, no listing
         if now == old.dirtime:
             return old._replace(scanned=time.time(), listed=0)
         at = {r: k for k, r in enumerate(old.rels)}
         same = {r: k for r, k in at.items() if now[k] == old.dirtime[k]}
-        kids, subs = [[] for _ in old.rels], [[] for _ in old.rels]  # per folder: its entries, its folders' rels
-        for i, p in enumerate(old.parent):
-            kids[p].append(i)
+        subs = [[] for _ in old.rels]  # per folder: its folders' rels
         for r in old.rels[1:]:  # [0] is ROOT itself
             subs[at[r.rpartition('/')[0]]].append(r)
+        moved = [-1] * len(old.rels)  # old folder -> its number now; -1: listed again or gone, and its entries with it
     names, parent, isdir, dirs, rels, dirtime = [], [], bytearray(), [], [], array('q')
     size, mtime = array('q'), array('d')
     listed = 0
@@ -130,14 +130,9 @@ def build(old=None):
         dirs.append(shown(unc_dir(rel)))  # only for showing and path terms: searches read no disk
         rels.append(rel)
         k = same.get(rel)
-        if k is not None:
+        if k is not None:  # not listed: its entries stay as old has them
+            moved[k] = here
             dirtime.append(old.dirtime[k])
-            for i in kids[k]:
-                names.append(old.names[i])
-                parent.append(here)
-                isdir.append(old.isdir[i])
-                size.append(old.size[i])
-                mtime.append(old.mtime[i])
             todo += subs[k]
             continue
         listed += 1
@@ -167,6 +162,11 @@ def build(old=None):
                 mtime.append(st.st_mtime)
                 if folder:
                     todo.append(rel + '/' + e.name)
+    if old:  # the kept entries go first, still in name order: pack's sort then only slots the listed ones in (~5x faster)
+        went = list(map(moved.__getitem__, old.parent))
+        keep = list(compress(count(), map((0).__le__, went)))
+        names[:0], parent[:0], isdir[:0] = col(old.names, keep), col(went, keep), col(old.isdir, keep)
+        size, mtime = array('q', col(old.size, keep)) + size, array('d', col(old.mtime, keep)) + mtime
     return pack(names, parent, isdir, dirs, time.time(), size, mtime, rels, dirtime, listed)
 
 
@@ -210,7 +210,7 @@ def parse(q):
 
 
 def term(t):
-    """One term and its modifiers -> ('term', run, rank); run(ix, cand) keeps the entries of cand that match."""
+    """One term and its modifiers -> ('term', run, rank); run(ix, cand) is the entries of cand that match."""
     mods = set()
     while m := MOD.match(t):
         mods.add(m[1].lower().rstrip('s'))
@@ -231,14 +231,14 @@ def term(t):
             rx = re.compile(t, flags)
         except re.error:  # half-typed pattern: match it as plain text
             rx = re.compile(re.escape(t), flags)
-        test = lambda ix, cand: map(rx.search, texts(ix, cand, on_path, case))
+        test = lambda ix, cand: keep(cand, map(rx.search, texts(ix, cand, on_path, case)))
     elif ext:
         exts = tuple('.' + e for e in s.split(';') if e)
         keys = [e + '\0' for e in exts]
-        test = lambda ix, cand: map(str.endswith, texts(ix, cand, False, False), repeat(exts))
+        test = lambda ix, cand: keep(cand, map(str.endswith, col(ix.lows, cand), repeat(exts)))
     elif '*' in s or '?' in s:
         rx = re.compile(''.join(WILD.get(p) or re.escape(p) for p in re.split(r'(\*\*|[*?])', s)), re.S)
-        test = lambda ix, cand: map(rx.fullmatch, texts(ix, cand, on_path, case))
+        test = lambda ix, cand: keep(cand, map(rx.fullmatch, texts(ix, cand, on_path, case)))
         if not on_path:  # wildcards match the whole name, so the first and last literal sit next to a \0
             lits = re.split(r'[*?]+', s.lower())
             lit = max(lits, key=len)
@@ -248,7 +248,7 @@ def term(t):
         test = lambda ix, cand: path_contains(ix, cand, s, case)
     elif s:
         keys = [s.lower()]
-        test = lambda ix, cand: map(contains, texts(ix, cand, False, case), repeat(s))
+        test = lambda ix, cand: keep(cand, map(contains, texts(ix, cand, False, case), repeat(s)))
     else:
         test = None
     if not all(k.strip('\0') for k in keys):  # a bare * has no text to look for
@@ -259,11 +259,12 @@ def term(t):
         if found is not None:
             cand = found
         elif lit:
-            cand = list(compress(cand, map(contains, col(ix.lows, cand), repeat(lit))))
-        if want_dir is not None:
-            sel = col(ix.isdir, cand)
-            cand = list(compress(cand, sel if want_dir else map(not_, sel)))
-        return list(compress(cand, test(ix, cand))) if test else cand
+            cand = keep(cand, map(contains, col(ix.lows, cand), repeat(lit)))
+        if want_dir:  # folders are few: pick them before the text is tested; files are most entries: after it
+            cand = keep(cand, col(ix.isdir, cand))
+        if test:
+            cand = test(ix, cand)
+        return list(filterfalse(ix.isdir.__getitem__, cand)) if want_dir is False else cand
     return ('term', run, max(map(len, keys), default=0))
 
 
@@ -314,15 +315,21 @@ def find_any(ix, keys):
     return sorted(found)
 
 
+def keep(cand, sel):
+    return list(compress(cand, sel))
+
+
 def col(seq, cand):
     # one value per candidate; map/compress keep the per-entry loop in C (~10x faster than a comprehension)
     return seq if isinstance(cand, range) else map(seq.__getitem__, cand)
 
 
 def prefixes(ix, case):
-    # "//NAS/share/folder/" per folder: path terms match the UNC path, with / for \
-    pre = ['//' + NAS + d + '/' for d in ix.dirs]
-    return pre if case else [p.lower() for p in pre]
+    # "//NAS/share/folder/" per folder: path terms match the UNC path, with / for \. Made once per scan.
+    if ('pre', case) not in ix.cache:
+        pre = ['//' + NAS + d + '/' for d in ix.dirs]
+        ix.cache['pre', case] = pre if case else [p.lower() for p in pre]
+    return ix.cache['pre', case]
 
 
 def texts(ix, cand, on_path, case):
@@ -335,16 +342,14 @@ def path_contains(ix, cand, s, case):
     # (when s has a /) its part up to the last / ends the prefix and the rest starts the name.
     # Checking folders once avoids building a path string per entry (~4x faster).
     pre = prefixes(ix, case)
-    xs = col(ix.names if case else ix.lows, cand)
-    inside = set(compress(count(), map(contains, pre, repeat(s))))
-    hit = map(inside.__contains__, col(ix.parent, cand))
+    xs = ix.names if case else ix.lows
+    inside = bytes(map(contains, pre, repeat(s)))  # one byte per folder: faster to look up than a set
     if '/' not in s:
-        return map(or_, hit, map(contains, xs, repeat(s)))
+        return keep(cand, map(or_, map(inside.__getitem__, col(ix.parent, cand)), map(contains, col(xs, cand), repeat(s))))
     head, _, tail = s.rpartition('/')
-    if not tail:
-        return hit
-    ends = set(compress(count(), map(str.endswith, pre, repeat(head + '/'))))
-    return map(or_, hit, map(and_, map(ends.__contains__, col(ix.parent, cand)), map(str.startswith, xs, repeat(tail))))
+    near = bytes(map(or_, inside, map(str.endswith, pre, repeat(head + '/'))))
+    cand = keep(cand, map(near.__getitem__, col(ix.parent, cand)))  # the few in a folder that can match at all
+    return keep(cand, map(or_, map(inside.__getitem__, col(ix.parent, cand)), map(str.startswith, col(xs, cand), repeat(tail))))
 
 
 class Refused(Exception):
