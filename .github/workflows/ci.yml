@@ -1,4 +1,4 @@
-# Every push to main and every pull request: run both test suites and build the exe.
+# Every push to main and every pull request: run the server's and the search bar's tests and build the exe.
 # The exe is kept as a downloadable artifact of the run (Actions → the run → Artifacts) for trying a change.
 name: CI
 
@@ -8,6 +8,16 @@ on:
   pull_request:
 
 jobs:
+  server:
+    runs-on: ubuntu-latest  # the NAS server is a Linux program; non-UTF-8 file names only exist there
+    defaults:
+      run:
+        working-directory: nas-server
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test the server
+        run: cargo test
+
   test:
     runs-on: windows-latest  # the search bar is a Windows app, and LocalIndex's tests use Windows paths
     steps:
@@ -15,12 +25,6 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
-      - uses: actions/setup-python@v7
-        with:
-          python-version: 3.x
-
-      - name: Test the server
-        run: python -m unittest -v test_nas_search
       - name: Test the search bar
         run: dotnet test NasSearchBar.Tests
       - name: Build the exe

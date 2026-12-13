@@ -11,7 +11,7 @@ using System.Text.Json;
 
 namespace NasSearchBar;
 
-// Talks to nas_search.py's /search endpoint. pin: the NAS certificate's SHA-256 from an earlier connection, or "".
+// Talks to the NAS server's /search endpoint. pin: the NAS certificate's SHA-256 from an earlier connection, or "".
 public sealed class NasClient(Uri server, string user, string password, string pin = "")
 {
     // The NAS serves DSM's own certificate, which is self-signed: the first one seen is trusted from then on and no
@@ -39,7 +39,7 @@ public sealed class NasClient(Uri server, string user, string password, string p
         Timeout = TimeSpan.FromSeconds(5),
     };
 
-    // nas_search.py listens on IPv4 only, and Windows takes ~2 s to refuse an IPv6 try that comes first,
+    // the NAS server listens on IPv4 only, and Windows takes ~2 s to refuse an IPv6 try that comes first,
     // e.g. localhost -> ::1. That made every request take 2 s.
     static async ValueTask<Stream> ConnectIPv4First(SocketsHttpConnectionContext ctx, CancellationToken ct)
     {

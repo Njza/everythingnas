@@ -118,8 +118,8 @@ first.
 
 ## Releasing
 
-Pushing a version tag does the rest ([`.github/workflows/release.yml`](.github/workflows/release.yml)): both test
-suites run, the exe is built with the tag's version, and a release with the exe is published. Tag only when the exe
+Pushing a version tag does the rest ([`.github/workflows/release.yml`](.github/workflows/release.yml)): the search
+bar's tests run, the exe is built with the tag's version, and a release with the exe is published. Tag only when the exe
 changed: every tag makes all installed search bars download it.
 
 ```bash
@@ -133,7 +133,7 @@ and builds the exe as a downloadable artifact ([`ci.yml`](.github/workflows/ci.y
 ## Development
 
 ```bash
-python -m unittest test_nas_search          # server
+cargo test --manifest-path nas-server/Cargo.toml   # server
 dotnet test NasSearchBar.Tests              # search bar logic
 dotnet publish NasSearchBar -c Release -o dist   # 0.3 MB exe on the installed .NET runtime
 ```
