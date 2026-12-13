@@ -36,6 +36,7 @@ input:focus-visible { outline-offset: 0; border-color: var(--accent); }
 .top { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 24px; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
 h1 { font-size: 22px; font-weight: 650; margin: 0; }
 h1 small { font-size: 13px; font-weight: 400; color: var(--muted); margin-left: 6px; }
+#update button { margin-left: 10px; }
 
 .login { max-width: 380px; margin-top: 40px; }
 .login h2 { font-size: 19px; font-weight: 650; margin: 0 0 4px; }
@@ -92,6 +93,7 @@ tbody .dir th::before { width: 14px; height: 11px; vertical-align: -1px; border:
 <main>
   <header class="top">
     <h1>NAS 搜索 <small>NAS 端 v__VERSION__</small></h1>
+    <p id="update" class="note"></p>
   </header>
   <section id="login" class="login" aria-labelledby="login-h" hidden>
     <h2 id="login-h">用 NAS 账号登录</h2>
@@ -196,6 +198,11 @@ async function start() {
     : '第一次扫描进行中，稍后刷新。');
   $('#q').focus();
   find();
+  get('/update').then(u => {
+    if (!u.newer) return say($('#update'), '已是最新版本');
+    say($('#update'), `有新版本 v${u.latest}`);
+    $('#update').append(el('button', {type: 'button', className: 'primary', textContent: '更新并重启', onclick: () => install(u.latest)}));
+  }, err => say($('#update'), err.message));
 }
 
 function showLogin(why) {
@@ -221,11 +228,25 @@ $('#logout').addEventListener('click', () => {
   $('#q').value = '';
   $('#hits').replaceChildren();
   say($('#summary'), '');
+  say($('#update'), '');
   showLogin('');
 });
 
 start();
 
+async function install(v) {
+  say($('#update'), `正在更新到 v${v}…`);
+  try {
+    if ((await get('/update', {method: 'POST'})).updating === null) return say($('#update'), '已是最新版本。');
+  } catch (err) {
+    return say($('#update'), err.message, true);
+  }
+  say($('#update'), `已装上 v${v}，服务器正在重启，之后会重新建索引…`);
+  for (;;) {  // wait for the restarted server, then show the new version
+    await new Promise(ok => setTimeout(ok, 2000));
+    try { if ((await get('/me')).version === v) return location.reload(); } catch {}
+  }
+}
 </script>
 </body>
 </html>

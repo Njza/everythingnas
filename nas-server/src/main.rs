@@ -1,13 +1,14 @@
 //! Everything-style instant file name search for a Synology NAS.
 //!
 //! Checks ROOT's folders for changes every CHECK_MINUTES, rescans it all every SCAN_MINUTES, keeps all names in
-//! memory and answers /search, /exts and /me for NasSearch.exe and the web page at /.
+//! memory and answers /search, /exts and /me for NasSearch.exe and the web page at /, which can also /update it.
 
 mod index;
 mod login;
 mod search;
 #[cfg(test)]
 mod tests;
+mod update;
 
 use axum::Router;
 use axum::extract::{ConnectInfo, Query, State};
@@ -15,13 +16,14 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum_server::tls_rustls::RustlsConfig;
 use index::{Index, ScanConfig};
-use login::Logins;
+use login::{Logins, Refused};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+// the release's tag: the release workflow writes it into Cargo.toml
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct App {
@@ -34,6 +36,9 @@ pub struct App {
     check_minutes: f64,
     index: RwLock<Index>,
     logins: Logins,
+    updater: update::Updater,
+    /// update::restart, but in tests
+    restart: fn(&Path),
 }
 
 impl App {
@@ -90,7 +95,8 @@ async fn handle(
     headers: HeaderMap,
 ) -> Response {
     let path = uri.path();
-    if method != Method::GET || !["/", "/search", "/exts", "/me"].contains(&path) {
+    let known = ["/", "/search", "/exts", "/me", "/update"].contains(&path);
+    if !(method == Method::GET && known || method == Method::POST && path == "/update") {
         return reply(StatusCode::NOT_FOUND, String::new(), JSON);
     }
     if path == "/" {
@@ -108,6 +114,9 @@ async fn handle(
         Ok(only) => only,
         Err(e) => return reply(StatusCode::from_u16(e.code).unwrap(), e.why, TEXT),
     };
+    if path == "/update" {
+        return update(app, method).await;
+    }
     let q = Query::<HashMap<String, String>>::try_from_uri(&uri)
         .map(|p| p.0.get("q").cloned())
         .ok()
@@ -131,6 +140,27 @@ async fn handle(
     .await
     .expect("a search");
     reply(StatusCode::OK, body, JSON)
+}
+
+/// GET /update: whether there is a newer release. POST /update: install it and restart into it a second later.
+async fn update(app: Arc<App>, method: Method) -> Response {
+    let done = if method == Method::GET {
+        app.updater.check().await
+    } else {
+        app.updater.update().await.map(|v| {
+            if v.is_some() {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await; // once this request's reply is out
+                    (app.restart)(&app.updater.exe);
+                });
+            }
+            serde_json::json!({ "updating": v })
+        })
+    };
+    match done {
+        Ok(v) => reply(StatusCode::OK, v.to_string(), JSON),
+        Err(Refused { code, why }) => reply(StatusCode::from_u16(code).unwrap(), why, TEXT),
+    }
 }
 
 /// DSM's certificate in cert_dir, as (chain, key); Err when there is none but logins would send passwords.
@@ -179,6 +209,10 @@ fn minutes(name: &str, default: &str) -> f64 {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("{VERSION}"); // an update runs the new binary so before it installs it
+        return;
+    }
     let root = env("ROOT", "/data");
     let port: u16 = env("PORT", "8765").parse().expect("PORT must be a port number");
     // DSM on this NAS, as the container reaches it. Set: every search needs a NAS account (each person's own, as for
@@ -199,6 +233,12 @@ async fn main() {
         check_minutes: minutes("CHECK_MINUTES", "1"),
         index: RwLock::new(Index::empty()),
         logins: Logins::new(&dsm_url, Duration::from_secs(4)),
+        updater: update::Updater::new(
+            update::RELEASES,
+            std::env::current_exe().expect("this binary's path"),
+            VERSION,
+        ),
+        restart: update::restart,
     });
     // DSM's own certificate, mounted read-only: the server then speaks HTTPS, so NAS passwords never cross the LAN
     // in plain text

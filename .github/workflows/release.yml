@@ -1,5 +1,6 @@
-# Pushing a tag like v1.1.0 builds the exe with that version, tests it, and publishes a GitHub release with
-# the exe; installed search bars pick it up within 12 hours (Updater.cs). The NAS files are taken from main.
+# Pushing a tag like v1.1.0 builds the exe and the NAS server with that version, tests them, and publishes a GitHub
+# release with the exe, nas-search-x86_64 and nas-search-aarch64. Installed search bars pick it up within 12 hours
+# (Updater.cs); NAS web pages offer it under 更新并重启 (nas-server/src/update.rs).
 #   git tag v1.1.0 && git push origin v1.1.0
 # A tag with a suffix (v1.1.0-beta) becomes a pre-release, which the search bars do not update to.
 name: Release
@@ -12,7 +13,38 @@ permissions:
   contents: write  # create the release
 
 jobs:
+  server:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]  # x86_64 and aarch64, the CPUs Synology's Container Manager runs on
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: nas-server
+    steps:
+      - uses: actions/checkout@v7
+      - name: Write this tag's version into the server
+        run: sed -i "s/^version = .*/version = \"${GITHUB_REF_NAME#v}\"/" Cargo.toml
+      - name: Test the server
+        run: cargo test
+      - name: Build it as one static binary for this CPU
+        run: |
+          sudo apt-get install -y musl-tools
+          t=$(uname -m)-unknown-linux-musl
+          rustup target add $t
+          cargo build --release --target $t
+          mkdir -p ../dist
+          cp target/$t/release/nas-search ../dist/nas-search-$(uname -m)
+      # The web page compares this version with the tag: a mismatch would offer the same update again and again
+      - name: Check its version
+        run: test "$(../dist/nas-search-$(uname -m) --version)" = "${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: server-${{ matrix.runner }}
+          path: dist/
+
   release:
+    needs: server  # one release with every file at once: a NAS never sees a release without its binary
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -37,6 +69,11 @@ jobs:
             throw "exe is $exe, tag is $tag"
           }
 
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Publish the release
         shell: bash
         env:
@@ -44,5 +81,5 @@ jobs:
         run: |
           pre=""
           [[ "$GITHUB_REF_NAME" == *-* ]] && pre="--prerelease"
-          gh release create "$GITHUB_REF_NAME" dist/NasSearch.exe \
+          gh release create "$GITHUB_REF_NAME" dist/NasSearch.exe dist/nas-search-* \
             --title "$GITHUB_REF_NAME" --generate-notes --verify-tag $pre

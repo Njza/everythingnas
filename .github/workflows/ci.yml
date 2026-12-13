@@ -9,7 +9,10 @@ on:
 
 jobs:
   server:
-    runs-on: ubuntu-latest  # the NAS server is a Linux program; non-UTF-8 file names only exist there
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]  # x86_64 and aarch64, the CPUs Synology's Container Manager runs on
+    runs-on: ${{ matrix.runner }}  # Linux, like the NAS: non-UTF-8 file names only exist there
     defaults:
       run:
         working-directory: nas-server
@@ -17,6 +20,13 @@ jobs:
       - uses: actions/checkout@v7
       - name: Test the server
         run: cargo test
+      - name: Build it as one static binary for this CPU
+        run: |
+          sudo apt-get install -y musl-tools
+          t=$(uname -m)-unknown-linux-musl
+          rustup target add $t
+          cargo build --release --target $t
+          target/$t/release/nas-search --version
 
   test:
     runs-on: windows-latest  # the search bar is a Windows app, and LocalIndex's tests use Windows paths

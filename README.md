@@ -8,8 +8,8 @@ come in one list and open straight in their default app.
 
 - **This PC**: NTFS drives are read like Everything does, from the master file table (C: with 1.1M entries in
   ~20 s), then kept current from the change journal, so new, renamed and deleted files show up within a second.
-- **NAS**: one Python file, standard library only, in Docker. It keeps names, sizes and dates in memory, so a search
-  never touches the disks. Every minute it lists again the folders whose date modified changed, so new, renamed
+- **NAS**: one static Rust binary, in Docker. It keeps names, sizes and dates in memory (~190 MB per million), so a
+  search never touches the disks. Every minute it lists again the folders whose date modified changed, so new, renamed
   and deleted files show up within about a minute; every 30 minutes it rescans everything.
 - **Fast**: a search over a million names takes 10–50 ms on the PC; the PC's results show first and the NAS's
   join them.
@@ -17,11 +17,12 @@ come in one list and open straight in their default app.
 
 ## Install
 
-**NAS** (DSM 7.2+, Container Manager, SMB on):
+**NAS** (DSM 7.2+, Container Manager, SMB on, internet access for the first start):
 
-1. Put [`nas_search.py`](https://raw.githubusercontent.com/Njza/everythingnas/main/nas_search.py) and [`docker-compose.yml`](https://raw.githubusercontent.com/Njza/everythingnas/main/docker-compose.yml) from this repo's
-   `main` into `/volume1/docker/nas-search/`.
+1. Put [`docker-compose.yml`](https://raw.githubusercontent.com/Njza/everythingnas/main/docker-compose.yml) from this repo's `main` into `/volume1/docker/nas-search/`. Nothing else.
 2. Container Manager → Project → Create → that folder → use the existing `docker-compose.yml` → Done.
+   Its first start downloads the server for the NAS's CPU (`nas-search-x86_64` or `nas-search-aarch64`) from the
+   latest release into that folder.
    It needs no edits: it searches every shared folder on `/volume1`, whose top folders become `\\NAS\share` paths.
    Uncomment the `/volume2` line if that volume exists, or list single shares instead.
 3. Open `https://<nas-ip>:8765` (the browser warns about DSM's self-signed certificate: go on) and log in with a
@@ -110,17 +111,18 @@ the folders instead and walks them again every 30 minutes.
 The search bar checks [the latest release](https://github.com/Njza/everythingnas/releases/latest) at start and every
 12 hours. A newer `NasSearch.exe` is downloaded, checked against GitHub's SHA-256 digest and put in place of the
 running one (which Windows allows to be renamed); it runs from the next start, or at once from the tray menu's
-重启以更新. 设置 → 检查更新 does the same at once, then offers 重启以更新. Pre-releases are skipped. The NAS side is not part of releases: its web page offers 更新并重启 when
-`nas_search.py` on `main` has a higher `VERSION`, replaces itself and restarts (the compose file mounts its folder
-writable for that); or take `nas_search.py` from `main`, replace it on the NAS and restart the project. Raise
-`VERSION` in `nas_search.py` with every change to it, or the page sees nothing new. A server on HTTPS needs a search bar from v1.2.0 on: release that
-first.
+重启以更新. 设置 → 检查更新 does the same at once, then offers 重启以更新. Pre-releases are skipped. The NAS server comes in the same
+releases, with the same version: its web page offers 更新并重启 when the latest release is newer. It downloads the
+binary for its CPU, checks it against GitHub's SHA-256 digest, runs it once with `--version`, then puts it in place of
+itself and restarts into it (the compose file mounts its folder writable for that). Or delete `nas-search` from the
+NAS folder and restart the project: it downloads the latest again.
 
 ## Releasing
 
-Pushing a version tag does the rest ([`.github/workflows/release.yml`](.github/workflows/release.yml)): the search
-bar's tests run, the exe is built with the tag's version, and a release with the exe is published. Tag only when the exe
-changed: every tag makes all installed search bars download it.
+Pushing a version tag does the rest ([`.github/workflows/release.yml`](.github/workflows/release.yml)): both test
+suites run, the exe and the server (static, for x86_64 and aarch64 Linux) are built with the tag's version, and one
+release with all three is published. Every tag makes all installed search bars download the exe, and every NAS page
+offer the server, even when only the other one changed.
 
 ```bash
 git tag v1.1.0

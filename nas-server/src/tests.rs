@@ -3,6 +3,7 @@
 use crate::index::{Index, Only, ScanConfig, build, pack, shown};
 use crate::login::{LOGIN, Logins, Refused};
 use crate::search::{exts, matches, me, parse, search};
+use crate::update::{Updater, asset, newer};
 use crate::{App, certificate, serve};
 use axum::extract::{Form, State};
 use axum::routing::post;
@@ -656,8 +657,28 @@ async fn each_login_finds_only_its_shares() {
     assert_eq!(me(&ix, "婉", &wan)["shares"], json!(["婉", "监控"])); // DSM's home is not indexed
 }
 
+static RESTARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn count_restart(_: &Path) {
+    RESTARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// An updater whose GitHub never answers.
+fn no_updates() -> Updater {
+    Updater::new("http://127.0.0.1:9/latest", "/nonexistent/nas-search".into(), "1.0.0")
+}
+
 /// Serves an App over root on a free port; returns its base URL.
 fn start(root: &Path, dsm_url: &str, tls: Option<(std::path::PathBuf, std::path::PathBuf)>) -> String {
+    start_with(root, dsm_url, tls, no_updates())
+}
+
+fn start_with(
+    root: &Path,
+    dsm_url: &str,
+    tls: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    updater: Updater,
+) -> String {
     let cfg = scan_config(root);
     let app = Arc::new(App {
         nas: "DS".to_owned(),
@@ -666,6 +687,8 @@ fn start(root: &Path, dsm_url: &str, tls: Option<(std::path::PathBuf, std::path:
         scan_minutes: 30.0,
         check_minutes: 1.0,
         logins: Logins::new(dsm_url, Duration::from_secs(4)),
+        updater,
+        restart: count_restart,
     });
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!(
@@ -716,7 +739,6 @@ async fn http() {
     assert_eq!(body["shares"], json!(["梅"]));
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(get(&base, "/nope", Some("梅:a:b")).await.0, 404);
-    assert_eq!(get(&base, "/update", Some("梅:a:b")).await.0, 404); // updates are left out for now
 
     let open = start(root.path(), "", None); // no DSM: no login, everything
     let body: Value = serde_json::from_str(&get(&open, q, None).await.1).unwrap();
@@ -775,4 +797,163 @@ fn no_logins_without_a_certificate() {
     let none = TempDir::new().unwrap();
     assert!(certificate(none.path(), "https://host.docker.internal:5001").is_err());
     assert_eq!(certificate(none.path(), ""), Ok(None)); // no logins, no passwords: plain HTTP is fine
+}
+
+// The web page's 更新并重启: installs the latest release's binary for this CPU, like the exe updates itself.
+
+/// What GitHub's latest release holds: its tag, this CPU's binary, and the digest GitHub gives for it.
+type Release = Arc<Mutex<(String, Vec<u8>, Option<String>)>>;
+
+/// GitHub: /latest describes the release as its API does, /bin serves the binary. Returns the /latest URL.
+async fn fake_github(release: Release) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("{base}/bin");
+    let app = axum::Router::new()
+        .route(
+            "/latest",
+            axum::routing::get(move |State(r): State<Release>| async move {
+                let (tag, _, digest) = r.lock().unwrap().clone();
+                json!({"tag_name": tag, "assets": [
+                    {"name": "NasSearch.exe", "browser_download_url": "nope", "digest": null},
+                    {"name": asset(), "browser_download_url": url, "digest": digest}]})
+                .to_string()
+            }),
+        )
+        .route(
+            "/bin",
+            axum::routing::get(|State(r): State<Release>| async move { r.lock().unwrap().1.clone() }),
+        )
+        .with_state(release);
+    tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+    format!("{base}/latest")
+}
+
+fn sha256(data: &[u8]) -> Option<String> {
+    use sha2::Digest;
+    Some(format!(
+        "sha256:{}",
+        sha2::Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    ))
+}
+
+/// A release of tag whose binary is a script that says it is version says.
+fn release(tag: &str, says: &str) -> Release {
+    let bin = format!("#!/bin/sh\necho {says}\n").into_bytes();
+    let digest = sha256(&bin);
+    Arc::new(Mutex::new((tag.to_owned(), bin, digest)))
+}
+
+/// An updater at version 1.0.0 of a binary in a fresh folder.
+async fn updater(r: &Release) -> (TempDir, Updater) {
+    let dir = TempDir::new().unwrap();
+    let exe = dir.path().join("nas-search");
+    fs::write(&exe, "old").unwrap();
+    let u = Updater::new(&fake_github(r.clone()).await, exe, "1.0.0");
+    (dir, u)
+}
+
+#[test]
+fn versions_compare_as_numbers() {
+    assert!(newer("1.0.10", "1.0.9"));
+    assert!(newer("2", "1.0.0"));
+    assert!(!newer("1.0.0", "1.0.0"));
+    assert!(!newer("0.9.9", "1.0.0"));
+    assert!(!newer("1.1.0-beta", "1.0.0"));
+}
+
+#[tokio::test]
+async fn a_newer_version_is_installed() {
+    let r = release("v1.1.0", "1.1.0");
+    let (dir, u) = updater(&r).await;
+    assert_eq!(
+        u.check().await.unwrap(),
+        json!({"version": "1.0.0", "latest": "1.1.0", "newer": true})
+    );
+    assert_eq!(u.update().await, Ok(Some("1.1.0".to_owned())));
+    assert_eq!(fs::read(dir.path().join("nas-search")).unwrap(), r.lock().unwrap().1);
+    assert!(!dir.path().join("nas-search.new").exists());
+}
+
+#[tokio::test]
+async fn nothing_newer_changes_nothing() {
+    let r = release("v1.0.0", "1.0.0");
+    let (dir, u) = updater(&r).await;
+    assert_eq!(u.update().await, Ok(None));
+    assert_eq!(fs::read_to_string(dir.path().join("nas-search")).unwrap(), "old");
+}
+
+#[tokio::test]
+async fn a_binary_that_would_not_run_here_is_never_installed() {
+    let wrong_digest = release("v1.1.0", "1.1.0");
+    wrong_digest.lock().unwrap().2 = sha256(b"something else");
+    let says_another_version = release("v1.1.0", "2.0.0");
+    let not_a_program = release("v1.1.0", "1.1.0");
+    let page = b"<html>404</html>".to_vec();
+    *not_a_program.lock().unwrap() = ("v1.1.0".to_owned(), page.clone(), sha256(&page));
+    for r in [wrong_digest, says_another_version, not_a_program] {
+        let (dir, u) = updater(&r).await;
+        let e = u.update().await.unwrap_err();
+        assert_eq!(e.code, 502, "{}", e.why);
+        assert_eq!(fs::read_to_string(dir.path().join("nas-search")).unwrap(), "old");
+        assert!(!dir.path().join("nas-search.new").exists());
+    }
+}
+
+#[tokio::test]
+async fn a_release_without_this_cpus_binary_says_so() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/latest", listener.local_addr().unwrap());
+    let exe_only = axum::Router::new().route(
+        "/latest",
+        axum::routing::get(|| async {
+            json!({"tag_name": "v1.1.0", "assets": [{"name": "NasSearch.exe"}]}).to_string()
+        }),
+    );
+    tokio::spawn(async { axum::serve(listener, exe_only).await.unwrap() });
+    let e = Updater::new(&url, "/nonexistent/nas-search".into(), "1.0.0")
+        .update()
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, 502);
+    assert!(e.why.contains(&asset()), "{}", e.why);
+}
+
+#[tokio::test]
+async fn a_read_only_mount_says_how_to_fix_it() {
+    let r = release("v1.1.0", "1.1.0");
+    let u = Updater::new(&fake_github(r).await, "/nonexistent/gone/nas-search".into(), "1.0.0");
+    let e = u.update().await.unwrap_err();
+    assert_eq!(e.code, 500);
+    assert!(e.why.contains(".:/app"), "{}", e.why);
+}
+
+#[tokio::test]
+async fn only_a_login_may_update_and_it_restarts() {
+    let root = tree(&["docs/a.txt"]);
+    let r = release("v1.1.0", "1.1.0");
+    let post = |base: String| async move {
+        reqwest::Client::new()
+            .post(format!("{base}/update"))
+            .send()
+            .await
+            .unwrap()
+    };
+    let (dir, u) = updater(&r).await;
+    let locked = start_with(root.path(), "https://127.0.0.1:9", None, u);
+    assert_eq!(post(locked).await.status(), 401);
+    assert_eq!(fs::read_to_string(dir.path().join("nas-search")).unwrap(), "old");
+
+    let (_dir, u) = updater(&r).await;
+    let before = RESTARTS.load(std::sync::atomic::Ordering::SeqCst);
+    let open = start_with(root.path(), "", None, u); // no DSM_URL: anyone may
+    assert_eq!(
+        post(open).await.json::<Value>().await.unwrap(),
+        json!({"updating": "1.1.0"})
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(RESTARTS.load(std::sync::atomic::Ordering::SeqCst), before + 1);
 }
