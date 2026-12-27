@@ -11,7 +11,7 @@ jobs:
   server:
     strategy:
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]  # x86_64 and aarch64, the CPUs Synology's Container Manager runs on
+        runner: [ubuntu-26.04, ubuntu-26.04-arm]  # x86_64 and aarch64, the CPUs Synology's Container Manager runs on
     runs-on: ${{ matrix.runner }}  # Linux, like the NAS: non-UTF-8 file names only exist there
     defaults:
       run:
